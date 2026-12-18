@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { useWallet } from "@solana/wallet-adapter-react";
+import { useSolBetIdentity } from "../wallet/SolBetIdentity";
 import { PublicKey } from "@solana/web3.js";
 import { AnchorProvider, Program, web3, BN } from "@coral-xyz/anchor";
 import { useNavigate } from "react-router-dom";
@@ -19,7 +19,7 @@ const FetchQuestion = () => {
     const TRUTH_NETWORK_PROGRAM_ID = constants.TRUTH_NETWORK_PROGRAM_ID;
 
     const { bettingIDL, truthNetworkIDL } = getIdls();
-    const { publicKey, connected } = useWallet();
+    const { publicKey, connected } = useSolBetIdentity();
     const navigate = useNavigate();
     const [refreshingList, setRefreshingList] = useState(false);
     const [allQuestions, setAllQuestions] = useState([]);
@@ -249,7 +249,7 @@ const FetchQuestion = () => {
                             claimed = bettorAccount.claimed;
                         } catch (e) {
                             // no bet or PDA not found
-                            console.log("no bet of PDA not found")
+
                         }
         
                         return {

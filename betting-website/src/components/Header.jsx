@@ -1,14 +1,14 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
-import { WalletMultiButton } from "@solana/wallet-adapter-react-ui";
-import { useWallet } from "@solana/wallet-adapter-react";
+import WalletButton from "../wallet/WalletButton";
+import { useSolBetIdentity } from "../wallet/SolBetIdentity";
 import { FaBars, FaTimes, FaChevronDown, FaChevronUp } from "react-icons/fa";
 import { getConstants } from "../constants";
 import VersionDropdown from "./VersionDropdown";
 
 
 const Header = () => {
-    const { publicKey } = useWallet();
+    const { publicKey } = useSolBetIdentity();
     const [isMenuOpen, setIsMenuOpen] = useState(false);
     const constants = getConstants();
     
@@ -54,7 +54,7 @@ const Header = () => {
                         </a> */}
                         
                         <div className="max-w-[140px] sm:max-w-[180px]">
-                            <WalletMultiButton className="truncate w-full !text-sm !px-2" />
+                            <WalletButton />
                         </div>
 
                         {/* Version Dropdown */}
@@ -103,7 +103,7 @@ const Header = () => {
                             </Link>
                         )}
                         <div className="flex justify-center">
-                            <WalletMultiButton />
+                            <WalletButton />
                         </div>
                         
                         {/* Version Dropdown */}

@@ -1,216 +1,33 @@
-import { VersionedTransaction, TransactionMessage } from "@solana/web3.js";
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-export const isTransientRpcError = (err) => {
-  const m = String(err?.message || "").toLowerCase();
-  return (
-    m.includes("blockhash not found") ||
-    m.includes("block height exceeded") ||
-    m.includes("node is behind") ||
-    m.includes("too many requests") ||
-    m.includes("rate limit") ||
-    m.includes("service unavailable") ||
-    m.includes("gateway timeout") ||
-    m.includes("timeout") ||
-    m.includes("connection closed") ||
-    m.includes("failed to fetch")
-  );
-};
-
-/** Wait for signature via WS first, then poll as fallback */
-export const waitForSig = async (connection, sig, timeoutMs = 90_000) => {
-  let subId = null;
-  let done = false;
-  let lastStatus = null;
-
-  const timeout = setTimeout(() => {
-    if (!done) done = true;
-  }, timeoutMs);
-
-  try {
-    // 1) WebSocket subscription (best-effort)
-    try {
-      await new Promise((resolve, reject) => {
-        subId = connection.onSignature(
-          sig,
-          (notif) => {
-            lastStatus = notif;
-            if (notif?.err) {
-              const e = new Error("Transaction failed on-chain");
-              e.status = notif;
-              reject(e);
-            } else {
-              resolve();
-            }
-          },
-          "confirmed"
-        );
-      });
-      done = true;
-      return lastStatus || { confirmationStatus: "confirmed" };
-    } catch {
-      // fall through to polling
-    }
-
-    // 2) Polling fallback
-    const start = Date.now();
-    while (!done && Date.now() - start < timeoutMs) {
-      const { value } = await connection.getSignatureStatuses([sig], {
-        searchTransactionHistory: true,
-      });
-      const st = value?.[0];
-      lastStatus = st || lastStatus;
-
-      if (st) {
-        if (st.err) {
-          const e = new Error("Transaction failed on-chain");
-          e.status = st;
-          throw e;
-        }
-        if (
-          st.confirmations === null ||
-          st.confirmationStatus === "confirmed" ||
-          st.confirmationStatus === "finalized"
-        ) {
-          done = true;
-          return st;
-        }
-      }
-      await sleep(1200);
-    }
-
-    const e = new Error("Confirmation timeout");
-    e.status = lastStatus;
-    throw e;
-  } finally {
-    clearTimeout(timeout);
-    if (subId !== null) {
-      try {
-        await connection.removeSignatureListener(subId);
-      } catch {}
-    }
+import { Transaction } from "@solana/web3.js";
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+export const isTransientRpcError = err => /blockhash not found|block height exceeded|node is behind|too many requests|rate limit|service unavailable|gateway timeout|timeout|connection closed|failed to fetch/i.test(String(err?.message || ""));
+export async function waitForSig(connection, sig, timeoutMs = 90000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    let status;
+    try { status = (await connection.getSignatureStatuses([sig], {searchTransactionHistory:true})).value[0]; }
+    catch (err) { if (!isTransientRpcError(err)) throw err; }
+    if (status?.err) throw new Error("Transaction failed on-chain: " + JSON.stringify(status.err));
+    if (status && (status.confirmationStatus === "confirmed" || status.confirmationStatus === "finalized" || status.confirmations === null)) return status;
+    await sleep(1200);
   }
-};
-
-/**
- * Common send + confirm for a single TransactionInstruction
- * wallet: Wallet Adapter (has sendTransaction)
- */
-export const sendAndConfirmIx = async (
-  ix,
-  { connection, wallet, feePayer, preflightCommitment = "confirmed", waitMs = 90_000 }
-) => {
-  const { blockhash, lastValidBlockHeight } =
-    await connection.getLatestBlockhash(preflightCommitment);
-
-  const tx = new Transaction({
-    feePayer,
-    recentBlockhash: blockhash,
-  }).add(ix);
-
+  const error = new Error("Confirmation timeout. Check transaction status before retrying: " + sig);
+  error.signature = sig; error.code = "TRANSIENT_SEND"; throw error;
+}
+export async function sendAndConfirmIxs({ixs, connection, wallet, feePayer, action = "SolBetX Transaction", waitMs = 90000}) {
+  const payer = feePayer || wallet?.publicKey;
+  if (!payer || !wallet?.prepare) throw new Error("Connect your wallet first");
+  if (!Array.isArray(ixs) || !ixs.length) throw new Error("No transaction instructions provided");
+  const tx = new Transaction().add(...ixs);
+  const raw = await wallet.prepare(tx, action, connection);
   let sig;
-  try {
-    sig = await wallet.sendTransaction(tx, connection);
-  } catch (sendErr) {
-    if (isTransientRpcError(sendErr)) {
-      const e = new Error("Network busy; submission uncertain");
-      e.code = "TRANSIENT_SEND";
-      e.original = sendErr;
-      throw e;
-    }
-    throw sendErr;
+  try { sig = await connection.sendRawTransaction(raw, {skipPreflight:false, maxRetries:3}); }
+  catch (err) {
+    if (!isTransientRpcError(err)) throw err;
+    const error = new Error("Submission uncertain. Check transaction status before retrying.");
+    error.code = "TRANSIENT_SEND"; error.original = err; throw error;
   }
-
-  // best-effort quick confirm
-  try {
-    await connection.confirmTransaction(
-      { signature: sig, blockhash, lastValidBlockHeight },
-      "confirmed"
-    );
-  } catch {
-    // proceed to waitForSig
-  }
-
   await waitForSig(connection, sig, waitMs);
   return sig;
-};
-
-/**
- * Send + confirm a list of instructions on the given connection.
- * Works with wallet-adapter wallets that support signTransaction.
- */
-export async function sendAndConfirmIxs({ ixs, connection, wallet, feePayer }) {
-  // Normalize wallet fields (supports either useWallet() object or a thin adapter)
-  const wp = wallet || {};
-  const publicKey       = wp.publicKey || wp?.adapter?.publicKey;
-  const sendTransaction = wp.sendTransaction || wp?.adapter?.sendTransaction;
-  const signTransaction = wp.signTransaction || wp?.adapter?.signTransaction;
-
-  const payer = feePayer || publicKey;
-  if (!payer) throw new Error("Missing feePayer/publicKey");
-  if (!sendTransaction && !signTransaction) throw new Error("Wallet cannot sign transactions");
-  if (!Array.isArray(ixs) || ixs.length === 0) throw new Error("No transaction instructions provided");
-
-  const {blockhash, lastValidBlockHeight,} = await connection.getLatestBlockhash("confirmed");
-
-  const message = new TransactionMessage({
-    payerKey: payer,
-    recentBlockhash: blockhash,
-    instructions: ixs,
-  }).compileToV0Message();
-
-  const transaction = new VersionedTransaction(message);
-
-  let signature;
-
-  // Try v0 first
-  try {
-    if (sendTransaction) {
-      // Wallet signs & sends
-      signature = await sendTransaction(transaction, connection, {
-        skipPreflight: false,
-        maxRetries: 3,
-      });
-    } else {
-      // Manual sign + raw send
-      const signedTransaction = await signTransaction(transaction);
-      signature = await connection.sendRawTransaction(
-        signedTransaction.serialize(), 
-        {
-          skipPreflight: false,
-          maxRetries: 3,
-        }
-      );
-    }
-  } catch (error) {
-    if (isTransientRpcError(error)) {
-      const uncertainError = new Error(
-        "Network error while submitting transaction. Check the transaction status before trying again."
-      );
-
-      uncertainError.code = "TRANSIENT_SEND";
-      uncertainError.original = error;
-
-      throw uncertainError;
-    }
-
-    throw error;
-  }
-
-  try {
-    await connection.confirmTransaction(
-      { signature, blockhash, lastValidBlockHeight },
-      "confirmed"
-    );
-  } catch (confirmError) {
-    console.warn(
-      "Direct confirmation failed; checking signature status:",
-      confirmError
-    );
-
-    await waitForSig(connection, signature);
-  }
-
-  return signature;
 }
+export const sendAndConfirmIx = (ix, options) => sendAndConfirmIxs({...options, ixs:[ix]});
