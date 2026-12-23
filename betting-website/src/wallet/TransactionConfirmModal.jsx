@@ -9,8 +9,8 @@ export default function TransactionConfirmModal({
   onRefresh,
   onCancel,
 }) {
-  const { manualOnly, signTransaction } = useSolBetIdentity();
-  const manualRequired = manualOnly || !signTransaction;
+  const { manualOnly, sendTransaction } = useSolBetIdentity();
+  const manualRequired = manualOnly || !sendTransaction;
   const [manual, setManual] = useState(manualRequired);
   const [signed, setSigned] = useState("");
   const [error, setError] = useState("");
@@ -25,7 +25,6 @@ export default function TransactionConfirmModal({
       await fn();
     } catch (e) {
       setError(e?.message || "Signing failed");
-      setManual(true);
     } finally {
       lock.current = false;
       setBusy(false);
@@ -56,6 +55,11 @@ export default function TransactionConfirmModal({
           </p>
         )}
         {!manualRequired && (
+          <p className="text-xs text-gray-600">
+            Review transaction details, fees and security warnings in your wallet. Do not approve if the site or transaction is flagged.
+          </p>
+        )}
+        {!manualRequired && (
           <button
             type="button"
             disabled={busy}
@@ -64,7 +68,7 @@ export default function TransactionConfirmModal({
           >
             {busy
               ? "Please wait..."
-              : `Sign with ${walletName || "Connected Wallet"}`}
+              : `Sign & Send with ${walletName || "Connected Wallet"}`}
           </button>
         )}
         {!manualRequired && (
@@ -145,7 +149,7 @@ export default function TransactionConfirmModal({
             </button>
           </div>
         )}
-        {manual && (
+        {(manualRequired || manual) && (
           <>
             <button
               type="button"

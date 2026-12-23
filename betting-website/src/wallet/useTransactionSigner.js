@@ -1,271 +1,90 @@
-import { useState, useRef, useEffect } from "react";
-import { Transaction, ComputeBudgetProgram } from "@solana/web3.js";
+import { useState, useRef, useEffect, useLayoutEffect } from "react";
+import { Transaction } from "@solana/web3.js";
 import { Buffer } from "buffer";
+import {
+  assertConnectionNetwork, deserializeLegacy, encodeUnsigned,
+  verifySignedTransaction, isTransactionSignature,
+} from "./transactionValidation.js";
+import { getConstants } from "../constants/index.js";
 
-// Maximum additional priority fee: 0.0001 SOL
-const MAX_PRIORITY_FEE_LAMPORTS = 100_000n;
-const MAX_COMPUTE_UNITS = 1_400_000;
-const LIGHTHOUSE_PROGRAM_ID = "L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95";
-
-function isLighthouse(ix) {
-  return ix.programId.toBase58() === LIGHTHOUSE_PROGRAM_ID;
-}
-
-// Restricted to the observed Solflare assertion layout; not a general decoder.
-function validateLighthouseInstruction(ix, original) {
-  if (ix.keys.length !== 1) {
-    throw new Error("Unexpected Lighthouse accounts");
-  }
-  const account = ix.keys[0];
-  if (!account.pubkey.equals(original.feePayer) ||
-      !account.isSigner || !account.isWritable) {
-    throw new Error("Unauthorized Lighthouse account or permissions");
-  }
-  const data = Buffer.from(ix.data);
-  if (data.length !== 26 ||
-      data.subarray(0, 4).toString("hex") !== "06050300" ||
-      data.subarray(12).toString("hex") !== "0403000001000000000000000000") {
-    throw new Error("Unsupported Lighthouse assertion");
-  }
-}
-
-function isComputeBudget(ix) {
-  return ix.programId.equals(ComputeBudgetProgram.programId);
-}
-
-function sameInstruction(a, b) {
-  if (!a.programId.equals(b.programId)) return false;
-
-  if (!Buffer.from(a.data).equals(Buffer.from(b.data))) {
-    return false;
-  }
-
-  if (a.keys.length !== b.keys.length) return false;
-
-  return a.keys.every((key, index) => {
-    const other = b.keys[index];
-
-    return (
-      key.pubkey.equals(other.pubkey) &&
-      key.isSigner === other.isSigner &&
-      key.isWritable === other.isWritable
-    );
-  });
-}
-
-function validateWalletTransaction(original, signed) {
-  // Fee payer must remain unchanged.
-  if (!original.feePayer?.equals(signed.feePayer)) {
-    throw new Error("Wallet changed the transaction fee payer");
-  }
-
-  // Blockhash must remain unchanged.
-  if (original.recentBlockhash !== signed.recentBlockhash) {
-    throw new Error("Wallet changed the transaction blockhash");
-  }
-
-  // SolBetX supplies a compute-unit limit before signing. Wallets may
-  // replace it with a bounded limit or add a bounded priority fee.
-  const originalApplication = original.instructions.filter(ix => !isComputeBudget(ix));
-  if (original.instructions.some(isLighthouse)) {
-    throw new Error("Unexpected original Lighthouse instruction");
-  }
-
-  const budgetInstructions = [];
-  const applicationInstructions = [];
-  const lighthouseInstructions = [];
-
-  for (const ix of signed.instructions) {
-    if (isComputeBudget(ix)) {
-      budgetInstructions.push(ix);
-    } else if (isLighthouse(ix)) {
-      validateLighthouseInstruction(ix, original);
-      if (applicationInstructions.length !== originalApplication.length) {
-        throw new Error("Unexpected Lighthouse instruction position");
-      }
-      lighthouseInstructions.push(ix);
-    } else {
-      applicationInstructions.push(ix);
-    }
-  }
-  if (lighthouseInstructions.length > 1) {
-    throw new Error("Unexpected multiple Lighthouse instructions");
-  }
-  if (originalApplication.length !== applicationInstructions.length) {
-    throw new Error("Wallet changed the transaction instructions");
-  }
-
-  for (let i = 0; i < originalApplication.length; i++) {
-    if (
-      !sameInstruction(originalApplication[i], applicationInstructions[i])
-    ) {
-      throw new Error("Wallet modified an original instruction");
-    }
-  }
-
-  // Verify global account permissions and required signers.
-  const originalMessage = original.compileMessage();
-  const signedMessage = signed.compileMessage();
-
-  const accountMap = (message) =>
-    new Map(
-      message.accountKeys.map((key, index) => [
-        key.toBase58(),
-        {
-          signer: message.isAccountSigner(index),
-          writable: message.isAccountWritable(index),
-        },
-      ]),
-    );
-
-  const originalAccounts = accountMap(originalMessage);
-  const signedAccounts = accountMap(signedMessage);
-
-  for (const [address, permissions] of originalAccounts) {
-    const actual = signedAccounts.get(address);
-
-    if (
-      !actual ||
-      actual.signer !== permissions.signer ||
-      actual.writable !== permissions.writable
-    ) {
-      throw new Error("Wallet changed account permissions");
-    }
-  }
-
-  const allowedAdditionalAccounts = new Set([
-    ComputeBudgetProgram.programId.toBase58(),
-  ]);
-  if (lighthouseInstructions.length > 0) {
-    allowedAdditionalAccounts.add(LIGHTHOUSE_PROGRAM_ID);
-  }
-
-  for (const [address, permissions] of signedAccounts) {
-    if (!originalAccounts.has(address)) {
-      if (
-        !allowedAdditionalAccounts.has(address) ||
-        permissions.signer ||
-        permissions.writable
-      ) {
-        throw new Error("Wallet added an unauthorized account");
-      }
-    }
-  }
-
-  // Only allow SetComputeUnitLimit and SetComputeUnitPrice.
-  let computeUnitLimit = null;
-  let computeUnitPrice = null;
-
-  for (const ix of budgetInstructions) {
-    if (ix.keys.length !== 0) {
-      throw new Error("Invalid compute budget accounts");
-    }
-
-    const data = Buffer.from(ix.data);
-
-    // SetComputeUnitLimit
-    if (data.length === 5 && data[0] === 2) {
-      if (computeUnitLimit !== null) {
-        throw new Error("Duplicate compute unit limit");
-      }
-
-      computeUnitLimit = data.readUInt32LE(1);
-
-      if (computeUnitLimit === 0 || computeUnitLimit > MAX_COMPUTE_UNITS) {
-        throw new Error("Invalid compute unit limit");
-      }
-
-      continue;
-    }
-
-    // SetComputeUnitPrice
-    if (data.length === 9 && data[0] === 3) {
-      if (computeUnitPrice !== null) {
-        throw new Error("Duplicate compute unit price");
-      }
-
-      computeUnitPrice = data.readBigUInt64LE(1);
-      continue;
-    }
-
-    throw new Error("Unsupported compute budget instruction");
-  }
-
-  // Calculate maximum additional priority fee.
-  const units = BigInt(computeUnitLimit ?? MAX_COMPUTE_UNITS);
-
-  const price = computeUnitPrice ?? 0n;
-
-  const priorityFee = (units * price + 999_999n) / 1_000_000n;
-
-  if (priorityFee > MAX_PRIORITY_FEE_LAMPORTS) {
-    throw new Error(
-      "Wallet priority fee exceeds the allowed maximum of 0.0001 SOL",
-    );
-  }
-
-
-}
-
-export function useTransactionSigner({
-  connection,
-  publicKey,
-  signTransaction,
-}) {
+export function useTransactionSigner(identity) {
   const [request, setRequest] = useState(null);
-
+  const currentIdentity = useRef(identity);
+  useLayoutEffect(() => { currentIdentity.current = identity; }, [identity]);
   const pending = useRef(null);
   const busy = useRef(false);
   const accepting = useRef(false);
   const mounted = useRef(true);
 
-  useEffect(
-    () => { mounted.current = true; return () => {
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
       mounted.current = false;
-      pending.current?.reject(new Error("Signing cancelled"));
+      const p = pending.current;
+      // A wallet send may already be on-chain. Do not report cancellation
+      // after submission begins, even if the identity provider remounts.
+      if (p && !p.submissionStarted) {
+        pending.current = null;
+        p.reject(new Error("Signing cancelled because the wallet changed."));
+      }
+    };
+  }, []);
 
+  function finish(p, error, result) {
+    if (pending.current === p) {
       pending.current = null;
-    }; },
-    [],
-  );
-
-  async function prepare(tx, action, requestConnection = connection) {
-    const connection = requestConnection;
-    if (pending.current || busy.current) {
-      throw new Error("Signing already in progress");
+      if (mounted.current) setRequest(null);
     }
+    if (error) p.reject(error);
+    else p.resolve(result);
+  }
 
-    if (!connection || !publicKey) {
-      throw new Error("Connect your wallet first");
+  function assertIdentity(address) {
+    if (!mounted.current || currentIdentity.current.publicKey?.toBase58() !== address) {
+      throw new Error("Signing cancelled because the wallet changed.");
     }
+  }
 
+  async function prepare(tx, action, connection) {
+    if (pending.current || busy.current) throw new Error("Signing already in progress.");
+    const { publicKey } = currentIdentity.current;
+    if (!connection || !publicKey) throw new Error("Connect your wallet first.");
+    if (!(tx instanceof Transaction)) throw new Error("Expected a legacy Solana transaction.");
+    if (tx.feePayer && !tx.feePayer.equals(publicKey)) {
+      throw new Error("Transaction fee payer does not match the current signer.");
+    }
+    if (tx.nonceInfo || tx.signatures.some(item => item.signature)) {
+      throw new Error("Durable nonce or partially signed transactions are not supported here.");
+    }
+    const address = publicKey.toBase58();
+    const network = getConstants().NETWORK;
     busy.current = true;
-
     try {
+      await assertConnectionNetwork(connection, network);
       const latest = await connection.getLatestBlockhash("confirmed");
-
-      if (!mounted.current) throw new Error("Signing cancelled");
+      assertIdentity(address);
       tx.feePayer = publicKey;
       tx.recentBlockhash = latest.blockhash;
+      tx.lastValidBlockHeight = latest.lastValidBlockHeight;
+      const message = tx.compileMessage();
+      // All current SolBetX actions only require the user's signature.
+      if (message.header.numRequiredSignatures !== 1 || !message.accountKeys[0].equals(publicKey)) {
+        throw new Error("Unexpected required transaction signers.");
+      }
 
-      const unsigned = tx
-        .serialize({
-          requireAllSignatures: false,
-          verifySignatures: false,
-        })
-        .toString("base64");
+      const unsigned = encodeUnsigned(tx);
+      const programIds = [...new Set(tx.instructions.map(ix => ix.programId.toBase58()))];
+      console.info(`[SolBetX:${action}] prepared`, {
+        network, signer: address, programIds,
+        lastValidBlockHeight: latest.lastValidBlockHeight,
+      });
 
       return await new Promise((resolve, reject) => {
         const data = {
-          action,
-          unsigned,
-          address: publicKey.toBase58(),
-          lastValidBlockHeight: latest.lastValidBlockHeight,
-          connection,
-          resolve,
-          reject,
+          action, address, network, programIds, unsigned,
+          blockhash: latest.blockhash, lastValidBlockHeight: latest.lastValidBlockHeight,
+          connection, submissionStarted: false, resolve, reject,
         };
-
         pending.current = data;
         setRequest(data);
       });
@@ -274,151 +93,122 @@ export function useTransactionSigner({
     }
   }
 
-  function cancel() {
-    const p = pending.current;
-
-    if (!p) return;
-
-    pending.current = null;
-    setRequest(null);
-
-    p.reject(new Error("Signing cancelled"));
+  async function assertCurrent(p) {
+    if (pending.current !== p) throw new Error("Signing request changed.");
+    assertIdentity(p.address);
+    const blockHeight = await p.connection.getBlockHeight("confirmed");
+    if (pending.current !== p) throw new Error("Signing request changed.");
+    assertIdentity(p.address);
+    if (blockHeight > p.lastValidBlockHeight) {
+      throw new Error("Transaction expired. Open manual signing and generate a fresh transaction.");
+    }
   }
 
-  async function assertCurrent(p) {
-    if (pending.current !== p) {
-      throw new Error("Signing request changed");
-    }
-
-    const blockHeight = await p.connection.getBlockHeight("confirmed");
-
-    if (blockHeight > p.lastValidBlockHeight) {
-      throw new Error(
-        "Transaction expired. Generate a fresh transaction and sign again.",
-      );
-    }
-
-    if (pending.current !== p) {
-      throw new Error("Signing request changed");
-    }
+  function cancel() {
+    if (accepting.current) return;
+    const p = pending.current;
+    if (!p || p.submissionStarted) return;
+    finish(p, new Error("Signing cancelled."));
   }
 
   async function refresh() {
-    if (accepting.current) {
-      throw new Error("Signing already in progress");
-    }
-
+    if (accepting.current) throw new Error("Signing already in progress.");
     const p = pending.current;
-
-    if (!p) return;
-
-    const tx = Transaction.from(Buffer.from(p.unsigned, "base64"));
-
-    const latest = await p.connection.getLatestBlockhash("confirmed");
-
-    if (pending.current !== p || accepting.current) {
-      throw new Error("Signing request changed");
-    }
-
-    tx.recentBlockhash = latest.blockhash;
-
-    const next = {
-      ...p,
-      unsigned: tx
-        .serialize({
-          requireAllSignatures: false,
-          verifySignatures: false,
-        })
-        .toString("base64"),
-
-      lastValidBlockHeight: latest.lastValidBlockHeight,
-    };
-
-    pending.current = next;
-    setRequest(next);
-  }
-
-  async function accept(mode, encoded) {
-    const p = pending.current;
-
-    if (!p) {
-      throw new Error("No pending transaction");
-    }
-
-    if (accepting.current) {
-      throw new Error("Signing already in progress");
-    }
-
+    if (!p) throw new Error("No pending transaction.");
     accepting.current = true;
-
     try {
-      await assertCurrent(p);
-
-      const original = Transaction.from(Buffer.from(p.unsigned, "base64"));
-
-      let signed;
-
-      if (mode === "wallet") {
-        if (!signTransaction || publicKey?.toBase58() !== p.address) {
-          throw new Error(
-            "Connect the original signer wallet or sign manually",
-          );
-        }
-
-        signed = await signTransaction(
-          Transaction.from(Buffer.from(p.unsigned, "base64")),
-        );
-      } else {
-        if (!encoded?.trim()) {
-          throw new Error("Enter the signed transaction");
-        }
-
-        signed = Transaction.from(Buffer.from(encoded.trim(), "base64"));
-      }
-
-      const originalMessage = Buffer.from(original.serializeMessage());
-
-      const signedMessage = Buffer.from(signed.serializeMessage());
-
-      const exactMatch = originalMessage.equals(signedMessage);
-
-      if (!exactMatch) {
-        if (mode === "wallet") {
-          // Allow strictly validated wallet modifications.
-          validateWalletTransaction(original, signed);
-        } else {
-          // Manual signing requires an exact match.
-          throw new Error(
-            "Signed transaction does not match the original transaction",
-          );
-        }
-      }
-
-      if (!signed.verifySignatures(true)) {
-        throw new Error("Missing or invalid required signatures");
-      }
-
-      await assertCurrent(p);
-
-      const raw = signed.serialize({
-        requireAllSignatures: true,
-        verifySignatures: true,
-      });
-
-      pending.current = null;
-      setRequest(null);
-
-      p.resolve(raw);
+      const tx = deserializeLegacy(p.unsigned);
+      assertIdentity(p.address);
+      const latest = await p.connection.getLatestBlockhash("confirmed");
+      tx.recentBlockhash = latest.blockhash;
+      tx.lastValidBlockHeight = latest.lastValidBlockHeight;
+      tx.signatures = [];
+      const unsigned = encodeUnsigned(tx);
+      assertIdentity(p.address);
+      if (pending.current !== p) throw new Error("Signing request changed.");
+      const next = {
+        ...p, unsigned, blockhash: latest.blockhash,
+        lastValidBlockHeight: latest.lastValidBlockHeight,
+      };
+      pending.current = next;
+      setRequest(next);
+      console.info(`[SolBetX:${p.action}] refreshed`, { lastValidBlockHeight: next.lastValidBlockHeight });
     } finally {
       accepting.current = false;
     }
   }
 
-  return {
-    request,
-    prepare,
-    cancel,
-    refresh,
-    accept,
-  };
+  async function accept(mode, encoded) {
+    const p = pending.current;
+    if (!p) throw new Error("No pending transaction.");
+    if (accepting.current) throw new Error("Signing already in progress.");
+    if (mode !== "wallet" && mode !== "manual") throw new Error("Invalid signing mode.");
+    accepting.current = true;
+    try {
+      await assertCurrent(p);
+      const original = deserializeLegacy(p.unsigned);
+      if (mode === "wallet") {
+        const current = currentIdentity.current;
+        const adapter = current.wallet?.adapter;
+        if (
+          current.manualOnly ||
+          typeof current.sendTransaction !== "function" ||
+          !adapter?.connected ||
+          adapter.publicKey?.toBase58() !== p.address
+        ) {
+          throw new Error("Connect the original signer wallet or select manual signing.");
+        }
+
+        // Use the selected Wallet Adapter's send method. Its native
+        // sign-and-send path handles wallet security assertions and fees.
+        // The app does not strip assertions, suppress security warnings,
+        // or broadcast the wallet-managed transaction a second time.
+        p.submissionStarted = true;
+        try {
+          const signature = await current.sendTransaction(original, p.connection, {
+            skipPreflight: false,
+            preflightCommitment: "confirmed",
+            maxRetries: 3,
+          });
+          if (!isTransactionSignature(signature)) {
+            throw new Error("No valid transaction signature was returned.");
+          }
+          console.info(`[SolBetX:${p.action}] wallet submitted`, signature);
+          // A wallet may modify the blockhash, so confirmation must use the
+          // returned signature instead of our original blockhash strategy.
+          finish(p, null, { mode: "wallet", signature });
+        } catch (error) {
+          // No automatic retries or manual fallback after a wallet may have
+          // submitted. The caller will display the uncertainty to the user.
+          const signatureHint = isTransactionSignature(error?.signature)
+            ? ` Signature: ${error.signature}.` : "";
+          const uncertain = new Error(
+            "Wallet submission did not return a valid result. Check wallet activity and the explorer before trying again. " +
+            (error?.message || "Unknown wallet error.") + signatureHint
+          );
+          uncertain.code = "TRANSIENT_SEND";
+          if (isTransactionSignature(error?.signature)) uncertain.signature = error.signature;
+          finish(p, uncertain);
+        }
+        return;
+      }
+
+      const signed = deserializeLegacy(encoded);
+      const raw = verifySignedTransaction(original, signed);
+      await assertCurrent(p);
+      console.info(`[SolBetX:${p.action}] manual signature verified`, {
+        programIds: signed.instructions.map(ix => ix.programId.toBase58()),
+      });
+      // Manual signing retains exact-message and signature verification.
+      // SigningProvider sends these verified bytes exactly once.
+      finish(p, null, {
+        mode: "manual", raw: Buffer.from(raw), blockhash: p.blockhash,
+        lastValidBlockHeight: p.lastValidBlockHeight,
+      });
+    } finally {
+      accepting.current = false;
+    }
+  }
+
+  return { request, prepare, cancel, refresh, accept };
 }

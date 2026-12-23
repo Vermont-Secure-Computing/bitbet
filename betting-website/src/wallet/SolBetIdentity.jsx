@@ -6,11 +6,12 @@ const IdentityContext = createContext(null);
 export function SolBetIdentityProvider({ children }) {
   const browser = useWallet();
   const [manualKey, setManualKey] = useState(null);
-  const publicKey = manualKey || browser.publicKey;
+  const publicKey = manualKey || (browser.connected ? browser.publicKey : null);
   const manualOnly = !!manualKey;
   const identity = useMemo(() => ({
     publicKey, manualOnly, connected: !!publicKey,
     wallet: manualOnly ? null : browser.wallet,
+    sendTransaction: manualOnly ? undefined : browser.sendTransaction,
     signTransaction: manualOnly ? undefined : browser.signTransaction,
     signAllTransactions: manualOnly ? undefined : browser.signAllTransactions,
     connectPublicAddress: (address) => {
@@ -19,7 +20,7 @@ export function SolBetIdentityProvider({ children }) {
       setManualKey(key);
     },
     disconnectPublicAddress: () => setManualKey(null),
-  }), [publicKey, manualOnly, browser.wallet, browser.signTransaction, browser.signAllTransactions]);
+  }), [publicKey, manualOnly, browser.wallet, browser.sendTransaction, browser.signTransaction, browser.signAllTransactions]);
   // Clear account-specific UI and pending signing requests when identity changes.
   const key = `${manualOnly ? "manual" : "wallet"}:${publicKey?.toBase58() || "none"}`;
   return <IdentityContext.Provider value={identity}><React.Fragment key={key}>{children}</React.Fragment></IdentityContext.Provider>;

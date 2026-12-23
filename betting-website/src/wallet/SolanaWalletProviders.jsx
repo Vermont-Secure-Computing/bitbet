@@ -28,7 +28,8 @@ import { getConstants } from "../constants";
 
 export function SolanaWalletProviders({ children }) {
 
-    const endpoint = getConstants().DEFAULT_RPC_URL;
+    const { DEFAULT_RPC_URL: endpoint, NETWORK } = getConstants();
+    const network = NETWORK === "mainnet" ? "mainnet-beta" : "devnet";
 
     const connectionConfig = useMemo(
         () => ({
@@ -41,7 +42,7 @@ export function SolanaWalletProviders({ children }) {
     const wallets = useMemo(
         () => [
             new PhantomWalletAdapter(),
-            new SolflareWalletAdapter(),
+            new SolflareWalletAdapter({ network }),
             new TrustWalletAdapter(),
             new CoinbaseWalletAdapter(),
             new BitgetWalletAdapter(),
@@ -52,7 +53,7 @@ export function SolanaWalletProviders({ children }) {
             new TokenPocketWalletAdapter(),
             new MathWalletAdapter()
         ],
-        []
+        [network]
     );
 
     const onError = useCallback((error, adapter) => {

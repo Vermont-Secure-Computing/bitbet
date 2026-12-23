@@ -507,8 +507,9 @@ const QuestionDetails = () => {
                 toast.success("Bet placed successfully!", { transition: Bounce });
             } catch (e) {
                 if (e?.code === "TRANSIENT_SEND") {
-                    setTxStatus("pending");
-                    toast.info("Bet submitted. Network is catching up.", { transition: Bounce });
+                    setTxStatus("timeout");
+                    if (e.signature) setTxSig(e.signature);
+                    toast.warning(e.message, { transition: Bounce, autoClose: 10000 });
                 } else {
                     toast.error(e?.message || "Failed to place bet.", { transition: Bounce });
                     setTxStatus("failed");
@@ -644,8 +645,9 @@ const QuestionDetails = () => {
             console.error("Error claiming winnings:", error);
 
             if (error?.code === "TRANSIENT_SEND") {
-                setTxStatus("pending");
-                toast.info("Claim submitted. The network is still confirming it.", { transition: Bounce } );
+                setTxStatus("timeout");
+                if (error.signature) setTxSig(error.signature);
+                toast.warning(error.message, { transition: Bounce, autoClose: 10000 });
             } else {
                 const hint =  parseAnchorLogHint(error?.logs) || error?.message || "Failed to claim winnings.";
                 setTxStatus("failed");
@@ -927,7 +929,7 @@ const QuestionDetails = () => {
             console.error("Failed to delete event:", error);
 
             if (error?.code === "TRANSIENT_SEND") {
-                toast.info("Delete transaction submitted. The network is still confirming it.", { transition: Bounce });
+                toast.warning(error.message, { transition: Bounce, autoClose: 10000 });
             } else {
                 const hint =
                     parseAnchorLogHint(error?.logs) ||
