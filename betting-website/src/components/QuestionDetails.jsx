@@ -1,6 +1,7 @@
+import { usePrepareTransaction } from "../wallet/SigningProvider";
 import React, { useState, useEffect, useMemo } from "react";
 import { useParams, useLocation } from "react-router-dom";
-import { useWallet } from "@solana/wallet-adapter-react";
+import { useSolBetIdentity } from "../wallet/SolBetIdentity";
 import { PublicKey, SystemProgram } from "@solana/web3.js";
 import { Program, AnchorProvider, web3, BN } from "@coral-xyz/anchor";
 import { toast, Bounce } from "react-toastify";
@@ -25,6 +26,7 @@ import { sendAndConfirmIxs } from "../utils/txUtils";
 
 const QuestionDetails = () => {
     const constants = getConstants();
+    const prepare = usePrepareTransaction();
     const location = useLocation();
     const passedQuestionData = location.state;
     //console.log("passedQuestionData: ", passedQuestionData)
@@ -36,8 +38,8 @@ const QuestionDetails = () => {
     const navigate = useNavigate();
     const { bettingIDL, truthNetworkIDL } = getIdls();
     const [fetchingQuestionDetails, setFetchingQuestionDetails] = useState(false);
-    //const { publicKey, connected, signTransaction, signAllTransactions } = useWallet();
-    const wallet = useWallet();
+    //const { publicKey, connected, signTransaction, signAllTransactions } = useSolBetIdentity();
+    const wallet = useSolBetIdentity();
     const { publicKey, connected, signTransaction, sendTransaction, signAllTransactions } = wallet;
     //console.log("Wallet status:", publicKey?.toBase58(), connected);
 
@@ -48,7 +50,7 @@ const QuestionDetails = () => {
 
     const dummyWallet = new PublicKey("11111111111111111111111111111111")
     const walletAdapter = useMemo(() => {
-        if (publicKey && signTransaction) {
+        if (publicKey) {
             return {
                 publicKey,
                 signTransaction,
@@ -109,7 +111,6 @@ const QuestionDetails = () => {
           for (const rpcUrl of allRpcUrls) {
             if (!rpcUrl) continue;
             tried.push(rpcUrl);
-            console.log("============ trying rpc: ", rpcUrl);
 
             try {
               // Build connection/provider/programs for THIS rpcUrl
@@ -432,7 +433,7 @@ const QuestionDetails = () => {
     const handleBet = async (isOption1) => {
         //console.log("updated handle bet")
         setTxAction("bet");
-        const thinWallet = { publicKey, sendTransaction, signTransaction };
+        const thinWallet = {prepare,  publicKey, sendTransaction, signTransaction };
 
         if (!publicKey) return toast.error("Please connect your wallet.");
 
@@ -492,6 +493,7 @@ const QuestionDetails = () => {
 
             try {
                 const sig = await sendAndConfirmIxs({
+                action: "Place Bet",
                     ixs: [...computeBudgetIxs(), sim.ix],
                     connection: sim.conn,
                     wallet: thinWallet,
@@ -505,8 +507,9 @@ const QuestionDetails = () => {
                 toast.success("Bet placed successfully!", { transition: Bounce });
             } catch (e) {
                 if (e?.code === "TRANSIENT_SEND") {
-                    setTxStatus("pending");
-                    toast.info("Bet submitted. Network is catching up.", { transition: Bounce });
+                    setTxStatus("timeout");
+                    if (e.signature) setTxSig(e.signature);
+                    toast.warning(e.message, { transition: Bounce, autoClose: 10000 });
                 } else {
                     toast.error(e?.message || "Failed to place bet.", { transition: Bounce });
                     setTxStatus("failed");
@@ -523,7 +526,7 @@ const QuestionDetails = () => {
 
 
     const fetchWinner = async () => {
-        const thinWallet = { publicKey, sendTransaction, signTransaction };
+        const thinWallet = {prepare,  publicKey, sendTransaction, signTransaction };
 
         if (!publicKey) return toast.error("Please connect your wallet.");
         if (!bettingQuestion_PDA || !questionData?.truth?.questionKey) {
@@ -558,6 +561,7 @@ const QuestionDetails = () => {
             }
 
             await sendAndConfirmIxs({
+                action: "Fetch Winner",
                 ixs: [...computeBudgetIxs(), sim.ix],
                 connection: sim.conn,
                 wallet: thinWallet,
@@ -586,7 +590,7 @@ const QuestionDetails = () => {
 
     const claimWinnings = async () => {
         setTxAction("claim");
-        const thinWallet = { publicKey, sendTransaction, signTransaction, signAllTransactions, };
+        const thinWallet = {prepare,  publicKey, sendTransaction, signTransaction, signAllTransactions, };
 
         if (!publicKey) return toast.error("Please connect your wallet.");
         if (!bettingProgram) {return toast.error("Betting program is not ready. Please reload the page.");}
@@ -617,6 +621,7 @@ const QuestionDetails = () => {
             });
 
             const signature = await sendAndConfirmIxs({
+                action: "Claim Winnings",
                 ixs: [
                     ...computeBudgetIxs(),
                     built.ix,
@@ -625,8 +630,6 @@ const QuestionDetails = () => {
                 wallet: thinWallet,
                 feePayer: publicKey,
             });
-
-            console.log("winnings / refund claimed: ", signature);
 
             setTxSig(signature);
             setTxStatus("confirmed");
@@ -642,8 +645,9 @@ const QuestionDetails = () => {
             console.error("Error claiming winnings:", error);
 
             if (error?.code === "TRANSIENT_SEND") {
-                setTxStatus("pending");
-                toast.info("Claim submitted. The network is still confirming it.", { transition: Bounce } );
+                setTxStatus("timeout");
+                if (error.signature) setTxSig(error.signature);
+                toast.warning(error.message, { transition: Bounce, autoClose: 10000 });
             } else {
                 const hint =  parseAnchorLogHint(error?.logs) || error?.message || "Failed to claim winnings.";
                 setTxStatus("failed");
@@ -656,7 +660,7 @@ const QuestionDetails = () => {
 
 
     const claimCreatorCommission = async () => {
-        const thinWallet = { publicKey, sendTransaction, signTransaction };
+        const thinWallet = {prepare,  publicKey, sendTransaction, signTransaction };
 
         if (!publicKey) {
             return toast.error("Please connect your wallet.");
@@ -700,6 +704,7 @@ const QuestionDetails = () => {
             }
 
             await sendAndConfirmIxs({
+                action: "Claim Creator Commission",
                 ixs: [...computeBudgetIxs(), sim.ix],
                 connection: sim.conn,
                 wallet: thinWallet,
@@ -725,7 +730,7 @@ const QuestionDetails = () => {
 
 
     const deleteBettorAccount = async () => {
-        const thinWallet = { publicKey, sendTransaction, signTransaction };
+        const thinWallet = {prepare,  publicKey, sendTransaction, signTransaction };
 
         if (!publicKey) return toast.error("Please connect your wallet.");
         if (!bettingProgram) return toast.error("Betting program is not ready. Please reload the page.");
@@ -755,6 +760,7 @@ const QuestionDetails = () => {
             }
 
             await sendAndConfirmIxs({
+                action: "Delete Bettor Account",
                 ixs: [...computeBudgetIxs(), sim.ix],
                 connection: sim.conn,
                 wallet: thinWallet,
@@ -833,17 +839,16 @@ const QuestionDetails = () => {
                 bettingVaultSettled &&
                 truthSettled;
 
-            console.log("Delete event validation");
-            console.log("isFinalized: ", isFinalized);
-            console.log("vault lamports: ", vaultLamports);
-            console.log("bettingVaultSettled: ", bettingVaultSettled);
-            console.log("minRent: ", minRent);
-            console.log("revealEnded: ", revealEnded);
-            console.log("isCreator: ", isCreator);
-            console.log("isTruthAsker: ", isTruthAsker);
-            console.log("allBettorRecordsClosed: ", allBettorRecordsClosed);
-            console.log("truthSettled: ", truthSettled);
-            console.log("canDelete: ", canDelete);
+
+
+
+
+
+
+
+
+
+
             setCanDeleteEvent(canDelete);
 
         };
@@ -852,7 +857,7 @@ const QuestionDetails = () => {
     }, [questionData, publicKey]);
 
     const deleteEvent = async () => {
-        const thinWallet = { publicKey, sendTransaction, signTransaction };
+        const thinWallet = {prepare,  publicKey, sendTransaction, signTransaction };
 
         if (!publicKey) return toast.error("Connect wallet first");
         if (!bettingProgram || !truthNetworkProgram) {
@@ -867,7 +872,7 @@ const QuestionDetails = () => {
         ) {
             return toast.error("Event data is not ready. Please try again.");
         }
-        console.log("questionData.betting: ", questionData.betting)
+
         setLoading(true);
 
         try {
@@ -896,6 +901,7 @@ const QuestionDetails = () => {
             }
 
             const signature = await sendAndConfirmIxs({
+                action: "Delete Event",
                 ixs: [
                     ...computeBudgetIxs(),
                     built.ix,
@@ -905,7 +911,6 @@ const QuestionDetails = () => {
                 feePayer: publicKey,
             });
 
-            console.log("Event deleted transaction: ", signature);
             toast.success("Event deleted successfully!", {transition: Bounce});
 
             try {
@@ -924,7 +929,7 @@ const QuestionDetails = () => {
             console.error("Failed to delete event:", error);
 
             if (error?.code === "TRANSIENT_SEND") {
-                toast.info("Delete transaction submitted. The network is still confirming it.", { transition: Bounce });
+                toast.warning(error.message, { transition: Bounce, autoClose: 10000 });
             } else {
                 const hint =
                     parseAnchorLogHint(error?.logs) ||
@@ -995,7 +1000,6 @@ const QuestionDetails = () => {
         )
     }
 
-    console.log("question data: ", questionData)
     // console.log("bettor data: ", bettorData)
 
     // console.log("show delete event button: ", canDeleteEvent)
@@ -1479,6 +1483,5 @@ const QuestionDetails = () => {
 };
 
 export default QuestionDetails;
-
 
 

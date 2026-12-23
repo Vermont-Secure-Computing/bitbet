@@ -9,6 +9,8 @@ export function getConstants() {
 
     return {
         ...base,
+        NETWORK: network === "mainnet" ? "mainnet" : "devnet",
+        SOLSCAN_CLUSTER: network === "mainnet" ? "" : "?cluster=devnet",
         VERSION_NAME: version,
         AVAILABLE_VERSIONS: base.SOLBETX_VERSIONS,
     };

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { useWallet } from "@solana/wallet-adapter-react";
+import { useSolBetIdentity } from "../wallet/SolBetIdentity";
 import { PublicKey } from "@solana/web3.js";
 import { Connection, clusterApiUrl } from "@solana/web3.js";
 import { AnchorProvider, Program, setProvider, web3 } from "@coral-xyz/anchor";
@@ -11,7 +11,7 @@ import { getQuestionStatus } from "../utils/eventStatus";
 
 const UserDashboard = () => {
     const constants = getConstants();
-    const { wallet, publicKey, signTransaction, signAllTransactions, connected } = useWallet(); 
+    const { wallet, publicKey, signTransaction, signAllTransactions, connected } = useSolBetIdentity(); 
     const [userBets, setUserBets] = useState([]);
     const [loading, setLoading] = useState(true);
     const [userBettorRecords, setUserBettorRecords] = useState(null);
@@ -21,14 +21,14 @@ const UserDashboard = () => {
     // Initialize Truth and bitbet program on mount
     useEffect(() => {
         const setupPrograms = () => {
-            console.log("===== setting up betting and truth programs ======")
+
             try {
                 const { bettingIDL, truthNetworkIDL } = getIdls();
         
                 // Setup Provider & Programs
                 const rpcUrl = constants.DEFAULT_RPC_URL;
                 const connection = new web3.Connection(rpcUrl, "confirmed");
-                const walletAdapter = publicKey && signTransaction ? { 
+                const walletAdapter = publicKey ? { 
                     publicKey, 
                     signTransaction, 
                     signAllTransactions, 
@@ -45,7 +45,6 @@ const UserDashboard = () => {
                 setBettingProgram(bettingProgram);
                 setTruthProgram(truthProgram);
 
-                console.log("Program initialization success")
             } catch (err) {
                 console.error("Program initialization failed:", err);
             }
@@ -77,7 +76,7 @@ const UserDashboard = () => {
             ]);
             const enriched = await Promise.all(
                 bettorAccounts.map(async (bet) => {
-                    console.log("bet: ", bet)
+
                     const bettorData = bet.account;
                     const questionPDA = bettorData.questionPda;
 
@@ -132,34 +131,6 @@ const UserDashboard = () => {
     useEffect(() => {
         fetchBettorRecords();
     }, [publicKey]);
-
-    const deleteBettorRecord = async (bettorPda, bitbetPda) => {
-        try {
-            setDeleting(true);
-            const dummyPDA = new PublicKey("11111111111111111111111111111111");
-            const tx = await bettingProgram.methods
-                .deleteBettorAccount()
-                .accounts({
-                    user: publicKey,
-                    bettorAccount: bettorPda,
-                    bettingQuestion: bitbetPda,
-                    truthQuestion: dummyPDA,
-                })
-                .rpc();
-                
-                setLoadingDeleting(false);
-            console.log("Bettor account deleted:", tx);
-            toast.success("Bettor record deleted. Rent refunded!");
-            
-            // Fetch updated bettor data
-            await fetchBettorData();
-            
-        } catch (err) {
-            console.error("Failed to delete bettor account", err);
-            toast.error("Failed to delete bettor record.");
-            setLoadingDeleting(false);
-        }
-    };
 
     return (
         <div className="w-full min-h-screen bg-gray-900 text-white"> 

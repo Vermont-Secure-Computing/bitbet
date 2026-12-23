@@ -1,216 +1,108 @@
-import { VersionedTransaction, TransactionMessage } from "@solana/web3.js";
+import { Transaction } from "@solana/web3.js";
+import { Buffer } from "buffer";
+import { isTransactionSignature } from "../wallet/transactionValidation.js";
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+export const isTransientRpcError = err => /blockhash not found|block height exceeded|node is behind|too many requests|rate limit|service unavailable|gateway timeout|timeout|connection closed|failed to fetch/i.test(String(err?.message || ""));
 
-export const isTransientRpcError = (err) => {
-  const m = String(err?.message || "").toLowerCase();
-  return (
-    m.includes("blockhash not found") ||
-    m.includes("block height exceeded") ||
-    m.includes("node is behind") ||
-    m.includes("too many requests") ||
-    m.includes("rate limit") ||
-    m.includes("service unavailable") ||
-    m.includes("gateway timeout") ||
-    m.includes("timeout") ||
-    m.includes("connection closed") ||
-    m.includes("failed to fetch")
-  );
-};
+function encodeSignature(bytes) {
+  const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  let number = BigInt("0x" + Buffer.from(bytes).toString("hex"));
+  let encoded = "";
+  while (number > 0n) {
+    encoded = alphabet[Number(number % 58n)] + encoded;
+    number /= 58n;
+  }
+  for (const byte of bytes) {
+    if (byte !== 0) break;
+    encoded = "1" + encoded;
+  }
+  return encoded;
+}
 
-/** Wait for signature via WS first, then poll as fallback */
-export const waitForSig = async (connection, sig, timeoutMs = 90_000) => {
-  let subId = null;
-  let done = false;
-  let lastStatus = null;
+function uncertain(signature, reason) {
+  const error = new Error(reason + " Check transaction status before retrying: " + signature);
+  error.signature = signature;
+  error.code = "TRANSIENT_SEND";
+  return error;
+}
 
-  const timeout = setTimeout(() => {
-    if (!done) done = true;
-  }, timeoutMs);
-
-  try {
-    // 1) WebSocket subscription (best-effort)
+export async function waitForSig(connection, sig, timeoutMs = 90000) {
+  if (!isTransactionSignature(sig)) throw new Error("Invalid transaction signature.");
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    let status;
     try {
-      await new Promise((resolve, reject) => {
-        subId = connection.onSignature(
-          sig,
-          (notif) => {
-            lastStatus = notif;
-            if (notif?.err) {
-              const e = new Error("Transaction failed on-chain");
-              e.status = notif;
-              reject(e);
-            } else {
-              resolve();
-            }
-          },
-          "confirmed"
-        );
-      });
-      done = true;
-      return lastStatus || { confirmationStatus: "confirmed" };
-    } catch {
-      // fall through to polling
-    }
-
-    // 2) Polling fallback
-    const start = Date.now();
-    while (!done && Date.now() - start < timeoutMs) {
-      const { value } = await connection.getSignatureStatuses([sig], {
-        searchTransactionHistory: true,
-      });
-      const st = value?.[0];
-      lastStatus = st || lastStatus;
-
-      if (st) {
-        if (st.err) {
-          const e = new Error("Transaction failed on-chain");
-          e.status = st;
-          throw e;
-        }
-        if (
-          st.confirmations === null ||
-          st.confirmationStatus === "confirmed" ||
-          st.confirmationStatus === "finalized"
-        ) {
-          done = true;
-          return st;
-        }
+      status = (await connection.getSignatureStatuses([sig], { searchTransactionHistory: true })).value[0];
+    } catch (err) {
+      if (!isTransientRpcError(err)) {
+        throw uncertain(sig, "Confirmation response unavailable: " + (err?.message || "RPC error."));
       }
-      await sleep(1200);
     }
-
-    const e = new Error("Confirmation timeout");
-    e.status = lastStatus;
-    throw e;
-  } finally {
-    clearTimeout(timeout);
-    if (subId !== null) {
-      try {
-        await connection.removeSignatureListener(subId);
-      } catch {}
+    if (status?.err != null) {
+      throw new Error("Transaction failed on-chain: " + JSON.stringify(status.err) + ". Signature: " + sig);
     }
+    if (status?.err === null && (status.confirmationStatus === "confirmed" ||
+        status.confirmationStatus === "finalized" || status.confirmations === null)) return status;
+    await sleep(1200);
   }
-};
+  throw uncertain(sig, "Confirmation timeout.");
+}
 
-/**
- * Common send + confirm for a single TransactionInstruction
- * wallet: Wallet Adapter (has sendTransaction)
- */
-export const sendAndConfirmIx = async (
-  ix,
-  { connection, wallet, feePayer, preflightCommitment = "confirmed", waitMs = 90_000 }
-) => {
-  const { blockhash, lastValidBlockHeight } =
-    await connection.getLatestBlockhash(preflightCommitment);
-
-  const tx = new Transaction({
-    feePayer,
-    recentBlockhash: blockhash,
-  }).add(ix);
-
-  let sig;
-  try {
-    sig = await wallet.sendTransaction(tx, connection);
-  } catch (sendErr) {
-    if (isTransientRpcError(sendErr)) {
-      const e = new Error("Network busy; submission uncertain");
-      e.code = "TRANSIENT_SEND";
-      e.original = sendErr;
-      throw e;
+export async function sendAndConfirmSubmission({ connection, submission, waitMs = 90000 }) {
+  if (submission?.mode === "wallet") {
+    if (!isTransactionSignature(submission.signature)) {
+      throw new Error("Invalid wallet signature. Check wallet activity before trying again.");
     }
-    throw sendErr;
+    // The wallet already submitted the transaction. Confirm only; no raw send.
+    await waitForSig(connection, submission.signature, waitMs);
+    return submission.signature;
   }
 
-  // best-effort quick confirm
-  try {
-    await connection.confirmTransaction(
-      { signature: sig, blockhash, lastValidBlockHeight },
-      "confirmed"
-    );
-  } catch {
-    // proceed to waitForSig
+  if (submission?.mode !== "manual") throw new Error("Unsupported transaction submission mode.");
+  const { raw, blockhash } = submission;
+  const tx = Transaction.from(raw);
+  if (tx.recentBlockhash !== blockhash || !tx.verifySignatures(true)) {
+    throw new Error("Invalid manually signed transaction or blockhash.");
   }
+  const signature = encodeSignature(tx.signature);
 
-  await waitForSig(connection, sig, waitMs);
-  return sig;
-};
-
-/**
- * Send + confirm a list of instructions on the given connection.
- * Works with wallet-adapter wallets that support signTransaction.
- */
-export async function sendAndConfirmIxs({ ixs, connection, wallet, feePayer }) {
-  // Normalize wallet fields (supports either useWallet() object or a thin adapter)
-  const wp = wallet || {};
-  const publicKey       = wp.publicKey || wp?.adapter?.publicKey;
-  const sendTransaction = wp.sendTransaction || wp?.adapter?.sendTransaction;
-  const signTransaction = wp.signTransaction || wp?.adapter?.signTransaction;
-
-  const payer = feePayer || publicKey;
-  if (!payer) throw new Error("Missing feePayer/publicKey");
-  if (!sendTransaction && !signTransaction) throw new Error("Wallet cannot sign transactions");
-  if (!Array.isArray(ixs) || ixs.length === 0) throw new Error("No transaction instructions provided");
-
-  const {blockhash, lastValidBlockHeight,} = await connection.getLatestBlockhash("confirmed");
-
-  const message = new TransactionMessage({
-    payerKey: payer,
-    recentBlockhash: blockhash,
-    instructions: ixs,
-  }).compileToV0Message();
-
-  const transaction = new VersionedTransaction(message);
-
-  let signature;
-
-  // Try v0 first
+  // Send verified bytes once. If the response is uncertain, the transaction
+  // signature is already known locally and can be checked without rebroadcast.
   try {
-    if (sendTransaction) {
-      // Wallet signs & sends
-      signature = await sendTransaction(transaction, connection, {
-        skipPreflight: false,
-        maxRetries: 3,
-      });
-    } else {
-      // Manual sign + raw send
-      const signedTransaction = await signTransaction(transaction);
-      signature = await connection.sendRawTransaction(
-        signedTransaction.serialize(), 
-        {
-          skipPreflight: false,
-          maxRetries: 3,
-        }
-      );
+    const returned = await connection.sendRawTransaction(raw, {
+      skipPreflight: false, preflightCommitment: "confirmed", maxRetries: 3,
+    });
+    if (returned !== signature) {
+      throw new Error("RPC returned an unexpected transaction signature.");
     }
   } catch (error) {
-    if (isTransientRpcError(error)) {
-      const uncertainError = new Error(
-        "Network error while submitting transaction. Check the transaction status before trying again."
-      );
-
-      uncertainError.code = "TRANSIENT_SEND";
-      uncertainError.original = error;
-
-      throw uncertainError;
+    // A concrete preflight/program error should remain visible, but never
+    // automatically retry a possibly accepted transaction.
+    let status;
+    try {
+      status = (await connection.getSignatureStatuses([signature], { searchTransactionHistory: true })).value[0];
+    } catch {
+      // Status could not be determined.
     }
-
-    throw error;
+    if (status?.err != null) throw new Error("Transaction failed on-chain: " + JSON.stringify(status.err) + ". Signature: " + signature);
+    if (status?.err === null && (status.confirmationStatus === "confirmed" ||
+        status.confirmationStatus === "finalized" || status.confirmations === null)) return signature;
+    throw uncertain(signature, "Submission response uncertain: " + (error?.message || "RPC error."));
   }
 
-  try {
-    await connection.confirmTransaction(
-      { signature, blockhash, lastValidBlockHeight },
-      "confirmed"
-    );
-  } catch (confirmError) {
-    console.warn(
-      "Direct confirmation failed; checking signature status:",
-      confirmError
-    );
-
-    await waitForSig(connection, signature);
-  }
-
+  await waitForSig(connection, signature, waitMs);
   return signature;
 }
+
+export async function sendAndConfirmIxs({ ixs, connection, wallet, feePayer, action = "SolBetX Transaction", waitMs = 90000 }) {
+  const payer = feePayer || wallet?.publicKey;
+  if (!payer || !wallet?.prepare) throw new Error("Connect your wallet first");
+  if (!Array.isArray(ixs) || !ixs.length) throw new Error("No transaction instructions provided");
+  const tx = new Transaction().add(...ixs);
+  tx.feePayer = payer;
+  // Provider owns signing, submission, and confirmation for both modes.
+  return wallet.prepare(tx, action, connection, waitMs);
+}
+
+export const sendAndConfirmIx = (ix, options) => sendAndConfirmIxs({ ...options, ixs: [ix] });

@@ -1,5 +1,6 @@
+import { usePrepareTransaction } from "../wallet/SigningProvider";
 import React, { useState, useEffect } from "react";
-import { useWallet } from "@solana/wallet-adapter-react";
+import { useSolBetIdentity } from "../wallet/SolBetIdentity";
 import { PublicKey } from "@solana/web3.js";
 import { AnchorProvider, Program, BN, web3 } from "@coral-xyz/anchor";
 import { toast } from "react-toastify";
@@ -16,12 +17,13 @@ import { parseAnchorLogHint } from "../utils/logUtils";
 
 const CreateQuestion = ({setActiveTab}) => {
     const constants = getConstants();
+    const prepare = usePrepareTransaction();
     const BETTING_CONTRACT_PROGRAM_ID = constants.BETTING_CONTRACT_PROGRAM_ID;
     const TRUTH_NETWORK_PROGRAM_ID = constants.TRUTH_NETWORK_PROGRAM_ID;
 
     const { bettingIDL, truthNetworkIDL } = getIdls();
     const navigate = useNavigate();
-    const { wallet, publicKey, signTransaction, signAllTransactions, sendTransaction, connected } = useWallet(); 
+    const { wallet, publicKey, signTransaction, signAllTransactions, sendTransaction, connected } = useSolBetIdentity(); 
     const [questionText, setQuestionText] = useState("");
     const [bettingEndTime, setBettingEndTime] = useState(0);
     const [loading, setLoading] = useState(false);
@@ -50,7 +52,7 @@ const CreateQuestion = ({setActiveTab}) => {
     useEffect(() => {
         if (connected && publicKey) {
 
-            const walletAdapter = publicKey && signTransaction ? { 
+            const walletAdapter = publicKey ? { 
                 publicKey, 
                 signTransaction, 
                 signAllTransactions, 
@@ -66,7 +68,6 @@ const CreateQuestion = ({setActiveTab}) => {
             setBettingProgram(new Program(bettingIDL, provider));
             setTruthNetworkProgram(new Program(truthNetworkIDL, provider));
 
-            console.log("Betting & Truth Network Programs Initialized.");
         }
     }, [connected, publicKey]);
 
@@ -90,10 +91,8 @@ const CreateQuestion = ({setActiveTab}) => {
         const commit = new Date(commitEndTime);
         const reveal = new Date(revealEndTime);
 
-        console.log("close: ", close)
-        console.log("commit: ", commit)
-        console.log("reveal: ", reveal)
-    
+
+
         // Basic validations
         if (questionText.length < 10) 
             return toast.error("Event must be at least 10 characters.");
@@ -138,10 +137,9 @@ const CreateQuestion = ({setActiveTab}) => {
             return alert("Programs not ready yet. Please retry in a moment.");
         }
 
-        const thinWallet = {publicKey, sendTransaction, signTransaction, signAllTransactions}
+        const thinWallet = {prepare, publicKey, sendTransaction, signTransaction, signAllTransactions}
 
         setLoading(true);
-        console.log("Creating question...");
 
         try {
             /*
@@ -168,7 +166,6 @@ const CreateQuestion = ({setActiveTab}) => {
             let questionCount;
 
             if (!questionCounterAccount) {
-                console.log("Initializing question counter instruction...");
 
                 const initializeCounterTx = await truthNetworkProgram.methods
                     .initializeCounter()
@@ -197,8 +194,6 @@ const CreateQuestion = ({setActiveTab}) => {
                 TRUTH_NETWORK_PROGRAM_ID
             )
 
-            console.log("Truth Network question PDA:", questionPDA.toBase58());
-
             /**
              * Event times
              */
@@ -218,8 +213,6 @@ const CreateQuestion = ({setActiveTab}) => {
                 ], 
                 TRUTH_NETWORK_PROGRAM_ID
             );
-
-            console.log("Truth Network vault PDA: ", truthVaultPDA.toBase58());
 
             /**
              * Create the Truth Network Question
@@ -255,8 +248,6 @@ const CreateQuestion = ({setActiveTab}) => {
                 BETTING_CONTRACT_PROGRAM_ID
             );
 
-            console.log("Betting question PDA: ", bettingQuestionPDA.toBase58());
-
             const [bettingVaultPDA] = PublicKey.findProgramAddressSync(
                 [
                     Buffer.from("bet_vault"),
@@ -264,8 +255,6 @@ const CreateQuestion = ({setActiveTab}) => {
                 ],
                 bettingProgram.programId
             );
-
-            console.log("Betting vault PDA: ", bettingVaultPDA.toBase58());
 
             /**
              * Create the SolBetX betting event
@@ -287,16 +276,13 @@ const CreateQuestion = ({setActiveTab}) => {
 
             instructions.push(createBettingQuestion);
 
-            console.log(`Sending one transaction containing ${instructions.length} instructions`);
-
             const signature = await sendAndConfirmIxs({
+                action: "Create Event",
                 ixs: instructions,
                 connection,
                 wallet: thinWallet,
                 feePayer: publicKey,
             });
-
-            console.log("SolBetX event created successfully: ", signature);
 
             /*
             * Store social-sharing metadata.
